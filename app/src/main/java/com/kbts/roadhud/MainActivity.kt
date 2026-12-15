@@ -1,0 +1,344 @@
+package com.kbts.roadhud
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.ContentValues
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.PorterDuff
+import android.graphics.drawable.GradientDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.*
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.effects.OverlayEffect
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.*
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class MainActivity : ComponentActivity() {
+    private val st = HudState()
+    private lateinit var prefs: SharedPreferences
+    private lateinit var pv: PreviewView
+    private lateinit var recBtn: TextView
+    private lateinit var pauseBtn: TextView
+    private var cam: Camera? = null
+    private var vc: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
+    @Volatile private var rel = 0
+    private var inited = false
+    private var wantRec = false
+    private var rotating = false
+    private var fallback = false
+    private var errs = 0
+    private var elapsedBase = 0L
+    private var treeUri: Uri? = null
+    private var curPfd: ParcelFileDescriptor? = null
+    private var csv: OutputStream? = null
+    private var lastLoc: Location? = null
+    private var lastPath: Location? = null
+    private var chunkMin = 15
+    private var autoDim = true
+    private var dimmed = false
+    private var swallow = false
+    private val ui = Handler(Looper.getMainLooper())
+    private val io = Executors.newSingleThreadExecutor()
+    private val colors = listOf("Green" to 0xFF2EE66B.toInt(), "Yellow" to 0xFFFFD60A.toInt(), "Cyan" to 0xFF00E5FF.toInt(),
+        "Orange" to 0xFFFF9500.toInt(), "White" to Color.WHITE, "Red" to 0xFFFF3B30.toInt())
+
+    private val permReq = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { init() }
+    private val pick = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            treeUri = uri; prefs.edit().putString("tree", uri.toString()).apply(); toast("Recordings will save to the chosen folder")
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    private fun granted(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        prefs = getSharedPreferences("hud", 0)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
+        loadCfg(); buildUi()
+        val need = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.ACCESS_FINE_LOCATION).filter { !granted(it) }
+        if (need.isEmpty()) init() else permReq.launch(need.toTypedArray())
+    }
+
+    private fun loadCfg() {
+        st.mph = prefs.getBoolean("mph", false); st.date = prefs.getBoolean("date", true)
+        st.color = colors[prefs.getInt("color", 0).coerceIn(0, colors.lastIndex)].second
+        chunkMin = prefs.getInt("chunk", 15); autoDim = prefs.getBoolean("dim", true)
+        treeUri = prefs.getString("tree", null)?.let { Uri.parse(it) }
+    }
+
+    private fun circle(txt: String, size: Int, sp: Float, bg: Int) = TextView(this).apply {
+        text = txt; gravity = Gravity.CENTER; setTextColor(Color.WHITE); textSize = sp
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(bg) }
+    }
+
+    private fun buildUi() {
+        val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        pv = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
+        root.addView(pv, android.widget.FrameLayout.LayoutParams(-1, -1))
+        val gear = circle("⚙", 52, 26f, 0x66000000).apply { setOnClickListener { showSettings() } }
+        root.addView(gear, android.widget.FrameLayout.LayoutParams(dp(52), dp(52), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(10), dp(14), 0) })
+        pauseBtn = circle("❚❚", 48, 16f, 0x99000000.toInt()).apply { visibility = View.GONE; setOnClickListener { togglePause() } }
+        recBtn = circle("", 72, 26f, Color.WHITE).apply { setOnClickListener { if (wantRec) stopRec() else startRec() } }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            addView(pauseBtn, LinearLayout.LayoutParams(dp(48), dp(48)).apply { bottomMargin = dp(18) })
+            addView(recBtn, LinearLayout.LayoutParams(dp(72), dp(72)))
+        }
+        root.addView(col, android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(14) })
+        setContentView(root)
+    }
+
+    private fun updateRecUi() {
+        (recBtn.background as GradientDrawable).setColor(if (wantRec) 0xFFE53935.toInt() else Color.WHITE)
+        recBtn.text = if (wantRec) "■" else ""
+        pauseBtn.visibility = if (wantRec) View.VISIBLE else View.GONE
+        pauseBtn.text = if (st.paused) "▶" else "❚❚"
+    }
+
+    private fun init() {
+        if (inited) return
+        if (!granted(Manifest.permission.CAMERA)) { toast("Camera permission is required"); return }
+        inited = true; bindCamera(); startLoc(); ui.post(placeLoop)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun bindCamera() {
+        val f = ProcessCameraProvider.getInstance(this)
+        f.addListener({
+            val rot = windowManager.defaultDisplay.rotation
+            val rs = ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY).build()
+            val preview = Preview.Builder().setResolutionSelector(rs).setTargetRotation(rot).build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)))
+                .setTargetVideoEncodingBitRate(16_000_000).build()
+            val v = VideoCapture.Builder(recorder).setTargetRotation(rot).build(); vc = v
+            val ht = HandlerThread("hud").also { it.start() }
+            val fx = OverlayEffect(CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE, 0, Handler(ht.looper)) { it.printStackTrace() }
+            fx.setOnDrawListener { fr ->
+                val c = fr.overlayCanvas; val w = fr.size.width; val h = fr.size.height
+                c.drawColor(0, PorterDuff.Mode.CLEAR)
+                c.save(); if (rel == 180) c.rotate(180f, w / 2f, h / 2f)
+                Hud.draw(c, w, h, st); c.restore(); true
+            }
+            val prov = f.get(); prov.unbindAll()
+            cam = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA,
+                UseCaseGroup.Builder().addUseCase(preview).addUseCase(v).addEffect(fx).build())
+            rel = cam!!.cameraInfo.getSensorRotationDegrees(rot)
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    // ---------- recording ----------
+    private fun startRec() {
+        if (vc == null) { toast("Camera not ready yet"); return }
+        wantRec = true; fallback = false; errs = 0; elapsedBase = 0; rotating = false
+        st.dist = 0f; st.max = 0f; st.path.clear(); st.prof.clear(); lastLoc = null; lastPath = null
+        st.rec = true; st.paused = false; st.elapsed = 0; updateRecUi(); startSeg(); wake()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startSeg() {
+        val v = vc ?: return
+        val name = "MM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        var pr: PendingRecording? = null
+        val t = treeUri
+        if (t != null && !fallback) try {
+            val dir = DocumentsContract.buildDocumentUriUsingTree(t, DocumentsContract.getTreeDocumentId(t))
+            val doc = DocumentsContract.createDocument(contentResolver, dir, "video/mp4", "$name.mp4")!!
+            val pfd = contentResolver.openFileDescriptor(doc, "rw")!!
+            curPfd = pfd
+            pr = v.output.prepareRecording(this, FileDescriptorOutputOptions.Builder(pfd).build())
+            csv = contentResolver.openOutputStream(DocumentsContract.createDocument(contentResolver, dir, "text/csv", "$name.csv")!!)
+        } catch (e: Exception) { fallback = true; curPfd?.close(); curPfd = null; toast("SD card unavailable, saving to phone") }
+        if (pr == null) {
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.mp4"); put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/MileMemories")
+            }
+            pr = v.output.prepareRecording(this, MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(cv).build())
+            try {
+                val cc = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.csv"); put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/MileMemories")
+                }
+                contentResolver.insert(MediaStore.Files.getContentUri("external"), cc)?.let { csv = contentResolver.openOutputStream(it) }
+            } catch (e: Exception) { csv = null }
+        }
+        try { csv?.write("time,lat,lon,alt_m,speed,heading,trip_m\n".toByteArray()) } catch (e: Exception) { csv = null }
+        if (granted(Manifest.permission.RECORD_AUDIO)) pr = pr.withAudioEnabled()
+        recording = pr.start(ContextCompat.getMainExecutor(this)) { e -> onEvent(e) }
+    }
+
+    private fun onEvent(e: VideoRecordEvent) {
+        if (e is VideoRecordEvent.Status) {
+            val s = e.recordingStats.recordedDurationNanos / 1_000_000_000
+            st.elapsed = elapsedBase + s
+            if (!rotating && wantRec && s >= chunkMin * 60L) { rotating = true; recording?.stop() }
+        } else if (e is VideoRecordEvent.Finalize) {
+            try { curPfd?.close() } catch (_: Exception) {}; curPfd = null
+            try { csv?.close() } catch (_: Exception) {}; csv = null
+            elapsedBase += e.recordingStats.recordedDurationNanos / 1_000_000_000
+            rotating = false
+            if (!wantRec) return
+            if (e.hasError()) {
+                if (++errs > 3) { stopRec(); toast("Recording stopped (error ${e.error})"); return }
+                if (treeUri != null && !fallback) { fallback = true; toast("SD card unavailable, saving to phone") }
+            } else errs = 0
+            startSeg()
+        }
+    }
+
+    private fun togglePause() {
+        val r = recording ?: return
+        if (st.paused) r.resume() else r.pause()
+        st.paused = !st.paused; updateRecUi()
+    }
+
+    private fun stopRec() {
+        wantRec = false; st.rec = false; st.paused = false; updateRecUi()
+        recording?.stop(); recording = null; ui.removeCallbacks(dimR); setBright(-1f)
+    }
+
+    override fun onStop() { if (wantRec) { stopRec(); toast("Recording stopped because the app left the screen") }; super.onStop() }
+
+    // ---------- GPS + place name ----------
+    private val loc = object : LocationListener {
+        override fun onLocationChanged(l: Location) {
+            if (l.accuracy > 50f) return
+            st.lat = l.latitude; st.lon = l.longitude
+            if (l.hasSpeed()) st.speed = l.speed
+            if (st.speed > st.max) st.max = st.speed
+            if (st.speed > 1f && l.hasBearing()) st.hdg = l.bearing
+            if (l.hasAltitude()) st.alt = if (st.alt.isNaN()) l.altitude else st.alt * 0.8 + l.altitude * 0.2
+            val last = lastLoc; val d = if (last == null) 0f else last.distanceTo(l)
+            if (last == null || d >= 3f) { st.dist += d; lastLoc = l }
+            val lp = lastPath
+            if (lp == null || lp.distanceTo(l) >= 10f) {
+                lastPath = l; st.path.add(doubleArrayOf(l.latitude, l.longitude)); if (st.path.size > 300) st.path.removeAt(0)
+                if (!st.alt.isNaN() && (st.prof.isEmpty() || st.dist - st.prof.last()[0] >= 20f)) {
+                    st.prof.add(floatArrayOf(st.dist, st.alt.toFloat())); if (st.prof.size > 120) st.prof.removeAt(0)
+                }
+            }
+            if (wantRec && !st.paused) try {
+                csv?.write("${System.currentTimeMillis()},${l.latitude},${l.longitude},${l.altitude},${st.speed * 3.6f},${st.hdg},${st.dist.toInt()}\n".toByteArray()); csv?.flush()
+            } catch (_: Exception) {}
+        }
+        override fun onProviderEnabled(p: String) {}
+        override fun onProviderDisabled(p: String) {}
+        @Deprecated("Deprecated in Java") override fun onStatusChanged(p: String?, s: Int, b: Bundle?) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLoc() {
+        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) { toast("Location permission is needed for speed and altitude"); return }
+        getSystemService(LocationManager::class.java).requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, loc, Looper.getMainLooper())
+    }
+
+    private val placeLoop = object : Runnable {
+        override fun run() {
+            val la = st.lat; val lo = st.lon
+            if (!la.isNaN()) io.execute {
+                try {
+                    val cn = URL("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&lat=$la&lon=$lo").openConnection() as HttpURLConnection
+                    cn.setRequestProperty("User-Agent", "RoadHUD/2.0"); cn.connectTimeout = 5000; cn.readTimeout = 5000
+                    val a = JSONObject(cn.inputStream.bufferedReader().readText()).optJSONObject("address")
+                    if (a != null) {
+                        val town = listOf("town", "city", "village", "suburb", "county").map { a.optString(it) }.firstOrNull { it.isNotEmpty() } ?: ""
+                        st.place = listOf(a.optString("road"), town).filter { it.isNotEmpty() }.joinToString(", ")
+                    }
+                } catch (_: Exception) {}
+            }
+            ui.postDelayed(this, 25000)
+        }
+    }
+
+    // ---------- auto-dim ----------
+    private val dimR = Runnable { if (wantRec && autoDim) { setBright(0.01f); dimmed = true } }
+    private fun setBright(b: Float) { window.attributes = window.attributes.apply { screenBrightness = b } }
+    private fun wake() { setBright(-1f); dimmed = false; ui.removeCallbacks(dimR); if (wantRec && autoDim) ui.postDelayed(dimR, 30000) }
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.action == MotionEvent.ACTION_DOWN) { swallow = dimmed; wake() }
+        if (swallow) { if (ev.action == MotionEvent.ACTION_UP || ev.action == MotionEvent.ACTION_CANCEL) swallow = false; return true }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    // ---------- settings ----------
+    private fun showSettings() {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
+        fun row(label: String, v: View) = col.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, dp(4))
+            addView(TextView(this@MainActivity).apply { text = label; textSize = 16f }, LinearLayout.LayoutParams(0, -2, 1f)); addView(v)
+        })
+        fun spin(items: List<String>, sel: Int, on: (Int) -> Unit) = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items); setSelection(sel)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) = on(pos)
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        row("Speed unit", spin(listOf("km/h", "mph"), if (st.mph) 1 else 0) { st.mph = it == 1; prefs.edit().putBoolean("mph", st.mph).apply() })
+        row("HUD color", spin(colors.map { it.first }, prefs.getInt("color", 0)) { st.color = colors[it].second; prefs.edit().putInt("color", it).apply() })
+        row("New file every", spin(listOf("3 min", "5 min", "10 min", "15 min"), listOf(3, 5, 10, 15).indexOf(chunkMin).coerceAtLeast(3)) {
+            chunkMin = listOf(3, 5, 10, 15)[it]; prefs.edit().putInt("chunk", chunkMin).apply() })
+        row("Show date", CheckBox(this).apply { isChecked = st.date; setOnCheckedChangeListener { _, c -> st.date = c; prefs.edit().putBoolean("date", c).apply() } })
+        row("Dim screen while recording", CheckBox(this).apply { isChecked = autoDim; setOnCheckedChangeListener { _, c -> autoDim = c; prefs.edit().putBoolean("dim", c).apply() } })
+        val where = TextView(this).apply { textSize = 14f; text = if (treeUri != null) "Saving to: chosen folder (SD card)" else "Saving to: phone (Movies/MileMemories)" }
+        col.addView(where)
+        col.addView(Button(this).apply { text = "Choose SD card folder"; setOnClickListener {
+            toast("On the SD card, make a new folder (e.g. RoadHUD), open it, then tap Use this folder"); pick.launch(null) } })
+        col.addView(Button(this).apply { text = "Use phone storage"; setOnClickListener {
+            treeUri = null; prefs.edit().remove("tree").apply(); where.text = "Saving to: phone (Movies/MileMemories)" } })
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle("Settings").setView(ScrollView(this).apply { addView(col) })
+            .setPositiveButton("Done", null).show()
+    }
+
+    override fun onDestroy() {
+        try { getSystemService(LocationManager::class.java).removeUpdates(loc) } catch (_: Exception) {}
+        ui.removeCallbacksAndMessages(null); super.onDestroy()
+    }
+}
