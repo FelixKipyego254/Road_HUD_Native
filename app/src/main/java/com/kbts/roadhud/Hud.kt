@@ -38,7 +38,7 @@ object Hud {
         p.style = Paint.Style.FILL; p.textSize = sz; p.textAlign = al; p.color = col; c.drawText(s, x, y, p)
     }
 
-    fun draw(c: Canvas, w: Int, h: Int, s: HudState) {
+    @Synchronized fun draw(c: Canvas, w: Int, h: Int, s: HudState) {
         c.save(); c.scale(w / 1920f, h / 1080f)
         val acc = s.color
         val k = if (s.mph) 2.23694f else 3.6f
@@ -78,23 +78,27 @@ object Hud {
         p.style = Paint.Style.FILL; p.color = acc; c.drawCircle(1880f - p.measureText(d) - 36f, 66f, 20f, p)
         t(c, "MAX ${(s.max * k).roundToInt()} $u", 1880f, 135f, 36f, Paint.Align.RIGHT)
 
-        // analog speedometer (bottom-left), red needle
-        val cx = 200f; val cy = 880f; val r = 130f; val mx = if (s.mph) 100f else 160f
-        p.style = Paint.Style.STROKE; p.color = Color.WHITE; p.strokeWidth = 5f
-        for (i in 0..20) {
-            val a = Math.toRadians(135.0 + 270.0 * i / 20); val r0 = if (i % 5 == 0) r - 24 else r - 12
-            c.drawLine(cx + cos(a).toFloat() * r0, cy + sin(a).toFloat() * r0, cx + cos(a).toFloat() * r, cy + sin(a).toFloat() * r, p)
-        }
-        for (i in 0..4) {
-            val a = Math.toRadians(135.0 + 270.0 * i / 4)
-            t(c, "${(mx * i / 4).toInt()}", cx + cos(a).toFloat() * (r - 52), cy + sin(a).toFloat() * (r - 52) + 9f, 26f, Paint.Align.CENTER)
+        // analog speedometer (bottom-left): dark glass panel, grey arc, white ticks, red needle
+        val cx = 230f; val cy = 855f; val r = 140f; val mx = if (s.mph) 120f else 200f
+        p.clearShadowLayer()
+        box.set(40f, 700f, 420f, 1040f)
+        p.style = Paint.Style.FILL; p.color = 0x8C0E141E.toInt(); c.drawRoundRect(box, 24f, 24f, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = 0x48FFFFFF; c.drawRoundRect(box, 24f, 24f, p)
+        p.strokeWidth = 6f; p.color = 0x59FFFFFF; p.strokeCap = Paint.Cap.BUTT
+        box.set(cx - r, cy - r, cx + r, cy + r); c.drawArc(box, 135f, 270f, false, p)
+        for (i in 0..10) {
+            val a = Math.toRadians(135.0 + 27.0 * i); val ca = cos(a).toFloat(); val sa = sin(a).toFloat()
+            p.style = Paint.Style.STROKE; p.strokeWidth = 4f; p.color = Color.WHITE
+            c.drawLine(cx + ca * 122f, cy + sa * 122f, cx + ca * 140f, cy + sa * 140f, p)
+            if (i % 2 == 0) t(c, "${(mx * i / 10).toInt()}", cx + ca * 98f, cy + sa * 98f + 8f, 22f, Paint.Align.CENTER, 0xFFCCDDEE.toInt())
         }
         val na = Math.toRadians(135.0 + 270.0 * min(sp / mx, 1f))
-        p.style = Paint.Style.STROKE; p.strokeWidth = 10f; p.strokeCap = Paint.Cap.ROUND; p.color = 0xFFFF2D2D.toInt()
-        c.drawLine(cx, cy, cx + cos(na).toFloat() * (r - 18), cy + sin(na).toFloat() * (r - 18), p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 7f; p.strokeCap = Paint.Cap.ROUND; p.color = 0xFFFF5A4A.toInt()
+        c.drawLine(cx, cy, cx + cos(na).toFloat() * 115f, cy + sin(na).toFloat() * 115f, p)
         p.strokeCap = Paint.Cap.BUTT
-        t(c, u, cx, cy + 52f, 30f, Paint.Align.CENTER)
-        t(c, "${sp.roundToInt()}", 40f, 1045f, 120f)
+        t(c, "${sp.roundToInt()}", cx, 935f, 60f, Paint.Align.CENTER)
+        t(c, u, cx, 982f, 28f, Paint.Align.CENTER, 0xFF99CCFF.toInt())
+        p.setShadowLayer(8f, 0f, 2f, 0xCC000000.toInt())
 
         // location, clock, date, coordinates (bottom-center)
         if (s.place.isNotEmpty()) t(c, s.place, 960f, 900f, 46f, Paint.Align.CENTER)

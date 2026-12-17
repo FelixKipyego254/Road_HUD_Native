@@ -4,9 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PorterDuff
 import android.graphics.drawable.GradientDrawable
@@ -20,6 +22,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.util.Rational
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.MotionEvent
@@ -119,8 +122,11 @@ class MainActivity : ComponentActivity() {
 
     private fun buildUi() {
         val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        pv = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
-        root.addView(pv, android.widget.FrameLayout.LayoutParams(-1, -1))
+        pv = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+        val box = Box(this)
+        box.addView(pv, android.widget.FrameLayout.LayoutParams(-1, -1))
+        box.addView(HudView(this, st), android.widget.FrameLayout.LayoutParams(-1, -1))
+        root.addView(box, android.widget.FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         val gear = circle("⚙", 52, 26f, 0x66000000).apply { setOnClickListener { showSettings() } }
         root.addView(gear, android.widget.FrameLayout.LayoutParams(dp(52), dp(52), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(10), dp(14), 0) })
         pauseBtn = circle("❚❚", 48, 16f, 0x99000000.toInt()).apply { visibility = View.GONE; setOnClickListener { togglePause() } }
@@ -159,7 +165,7 @@ class MainActivity : ComponentActivity() {
                 .setTargetVideoEncodingBitRate(16_000_000).build()
             val v = VideoCapture.Builder(recorder).setTargetRotation(rot).build(); vc = v
             val ht = HandlerThread("hud").also { it.start() }
-            val fx = OverlayEffect(CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE, 0, Handler(ht.looper)) { it.printStackTrace() }
+            val fx = OverlayEffect(CameraEffect.VIDEO_CAPTURE, 0, Handler(ht.looper)) { it.printStackTrace() }
             fx.setOnDrawListener { fr ->
                 val c = fr.overlayCanvas; val w = fr.size.width; val h = fr.size.height
                 c.drawColor(0, PorterDuff.Mode.CLEAR)
@@ -168,7 +174,7 @@ class MainActivity : ComponentActivity() {
             }
             val prov = f.get(); prov.unbindAll()
             cam = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA,
-                UseCaseGroup.Builder().addUseCase(preview).addUseCase(v).addEffect(fx).build())
+                UseCaseGroup.Builder().addUseCase(preview).addUseCase(v).setViewPort(ViewPort.Builder(Rational(16, 9), rot).build()).addEffect(fx).build())
             rel = cam!!.cameraInfo.getSensorRotationDegrees(rot)
         }, ContextCompat.getMainExecutor(this))
     }
@@ -341,4 +347,18 @@ class MainActivity : ComponentActivity() {
         try { getSystemService(LocationManager::class.java).removeUpdates(loc) } catch (_: Exception) {}
         ui.removeCallbacksAndMessages(null); super.onDestroy()
     }
+}
+
+// Centered window that is always exactly 16:9, so the live HUD matches the recorded frame.
+class Box(ctx: Context) : android.widget.FrameLayout(ctx) {
+    override fun onMeasure(wm: Int, hm: Int) {
+        val w = MeasureSpec.getSize(wm); val h = MeasureSpec.getSize(hm)
+        val bw = if (w * 9 > h * 16) h * 16 / 9 else w
+        super.onMeasure(MeasureSpec.makeMeasureSpec(bw, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(bw * 9 / 16, MeasureSpec.EXACTLY))
+    }
+}
+
+// Live HUD drawn on top of the camera preview.
+class HudView(ctx: Context, private val st: HudState) : View(ctx) {
+    override fun onDraw(c: Canvas) { Hud.draw(c, width, height, st); postInvalidateDelayed(50) }
 }
