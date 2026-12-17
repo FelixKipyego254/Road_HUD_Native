@@ -8,6 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PorterDuff
@@ -26,6 +30,7 @@ import android.util.Rational
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.*
@@ -73,6 +78,9 @@ class MainActivity : ComponentActivity() {
     private var lastLoc: Location? = null
     private var lastPath: Location? = null
     private var lastGps = 0L
+    private var odo = 0f
+    private var altBase = Double.NaN
+    @Volatile private var dispRot = Surface.ROTATION_90
     private var chunkMin = 15
     private var autoDim = true
     private var dimmed = false
@@ -110,7 +118,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadCfg() {
-        st.mph = prefs.getBoolean("mph", false); st.date = prefs.getBoolean("date", true)
+        st.mph = prefs.getBoolean("mph", false); st.date = prefs.getBoolean("date", false)
         st.color = colors[prefs.getInt("color", 0).coerceIn(0, colors.lastIndex)].second
         chunkMin = prefs.getInt("chunk", 15); autoDim = prefs.getBoolean("dim", true)
         treeUri = prefs.getString("tree", null)?.let { Uri.parse(it) }
@@ -151,7 +159,7 @@ class MainActivity : ComponentActivity() {
     private fun init() {
         if (inited) return
         if (!granted(Manifest.permission.CAMERA)) { toast("Camera permission is required"); return }
-        inited = true; bindCamera(); startLoc(); ui.post(placeLoop)
+        inited = true; bindCamera(); startLoc(); startG(); ui.post(placeLoop)
     }
 
     @Suppress("DEPRECATION")
@@ -176,7 +184,7 @@ class MainActivity : ComponentActivity() {
             val prov = f.get(); prov.unbindAll()
             cam = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA,
                 UseCaseGroup.Builder().addUseCase(preview).addUseCase(v).setViewPort(ViewPort.Builder(Rational(16, 9), rot).build()).addEffect(fx).build())
-            rel = cam!!.cameraInfo.getSensorRotationDegrees(rot)
+            rel = cam!!.cameraInfo.getSensorRotationDegrees(rot); dispRot = rot
         }, ContextCompat.getMainExecutor(this))
     }
 
@@ -184,7 +192,7 @@ class MainActivity : ComponentActivity() {
     private fun startRec() {
         if (vc == null) { toast("Camera not ready yet"); return }
         wantRec = true; fallback = false; errs = 0; elapsedBase = 0; rotating = false
-        st.dist = 0f; st.max = 0f; st.path.clear(); st.prof.clear(); lastLoc = null; lastPath = null
+        st.dist = 0f; st.max = 0f; st.gain = 0f; st.grade = 0f; altBase = Double.NaN; st.path.clear(); st.prof.clear(); lastLoc = null; lastPath = null
         st.rec = true; st.paused = false; st.elapsed = 0; updateRecUi(); startSeg(); wake()
     }
 
@@ -253,6 +261,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() { if (wantRec) { stopRec(); toast("Recording stopped because the app left the screen") }; super.onStop() }
 
+    // ---------- G-force (phone mounted in landscape, camera facing forward) ----------
+    private val gl = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val gx = (if (dispRot == Surface.ROTATION_270) e.values[1] else -e.values[1]) / 9.81f
+            val gy = e.values[2] / 9.81f
+            st.gx += (gx - st.gx) * 0.2f; st.gy += (gy - st.gy) * 0.2f
+        }
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    }
+    private fun startG() {
+        val sm = getSystemService(SensorManager::class.java)
+        sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let { sm.registerListener(gl, it, SensorManager.SENSOR_DELAY_GAME) }
+    }
+
     // ---------- GPS + place name ----------
     private val loc = object : LocationListener {
         override fun onLocationChanged(l: Location) {
@@ -264,16 +286,23 @@ class MainActivity : ComponentActivity() {
             if (l.accuracy > 50f) return
             st.lat = l.latitude; st.lon = l.longitude
             if (l.hasSpeed()) st.speed = l.speed
-            if (st.speed > st.max) st.max = st.speed
+            if (wantRec && !st.paused && st.speed > st.max) st.max = st.speed
             if (st.speed > 1f && l.hasBearing()) st.hdg = l.bearing
             if (l.hasAltitude()) st.alt = if (st.alt.isNaN()) l.altitude else st.alt * 0.8 + l.altitude * 0.2
+            if (wantRec && !st.paused && !st.alt.isNaN()) {   // elevation gain, ignoring GPS jitter under 3 m
+                if (altBase.isNaN()) altBase = st.alt
+                val da = st.alt - altBase
+                if (da >= 3.0) { st.gain += da.toFloat(); altBase = st.alt } else if (da <= -3.0) altBase = st.alt
+            }
             val last = lastLoc; val d = if (last == null) 0f else last.distanceTo(l)
-            if (last == null || d >= 3f) { st.dist += d; lastLoc = l }
+            if (last == null || d >= 3f) { odo += d; if (wantRec && !st.paused) st.dist += d; lastLoc = l }
             val lp = lastPath
             if (lp == null || lp.distanceTo(l) >= 10f) {
                 lastPath = l; st.path.add(doubleArrayOf(l.latitude, l.longitude)); if (st.path.size > 300) st.path.removeAt(0)
-                if (!st.alt.isNaN() && (st.prof.isEmpty() || st.dist - st.prof.last()[0] >= 20f)) {
-                    st.prof.add(floatArrayOf(st.dist, st.alt.toFloat())); if (st.prof.size > 120) st.prof.removeAt(0)
+                if (!st.alt.isNaN() && (st.prof.isEmpty() || odo - st.prof.last()[0] >= 20f)) {
+                    st.prof.add(floatArrayOf(odo, st.alt.toFloat())); if (st.prof.size > 120) st.prof.removeAt(0)
+                    val ref = st.prof.lastOrNull { odo - it[0] >= 60f }
+                    if (ref != null) st.grade = st.grade * 0.7f + ((st.alt.toFloat() - ref[1]) / (odo - ref[0]) * 100f).coerceIn(-30f, 30f) * 0.3f
                 }
             }
             if (wantRec && !st.paused) try {
@@ -353,6 +382,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         try { getSystemService(LocationManager::class.java).removeUpdates(loc) } catch (_: Exception) {}
+        try { getSystemService(SensorManager::class.java).unregisterListener(gl) } catch (_: Exception) {}
         ui.removeCallbacksAndMessages(null); super.onDestroy()
     }
 }
