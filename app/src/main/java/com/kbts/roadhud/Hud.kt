@@ -46,8 +46,6 @@ object Hud {
         val sp = s.speed * k
 
         // mini route map (top-left)
-        box.set(40f, 40f, 270f, 270f)
-        p.clearShadowLayer(); p.style = Paint.Style.FILL; p.color = 0x66000000; c.drawRoundRect(box, 24f, 24f, p)
         val pts = s.path.toList()
         if (pts.isNotEmpty()) {
             val cs = cos(Math.toRadians(pts[0][0])).toFloat()
@@ -57,7 +55,8 @@ object Hud {
             fun X(q: DoubleArray) = 155f + ((q[1] - (o0 + o1) / 2) * cs * sc).toFloat()
             fun Y(q: DoubleArray) = 155f - ((q[0] - (a0 + a1) / 2) * sc).toFloat()
             path.reset(); pts.forEachIndexed { i, q -> if (i == 0) path.moveTo(X(q), Y(q)) else path.lineTo(X(q), Y(q)) }
-            p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = acc; p.strokeJoin = Paint.Join.ROUND; c.drawPath(path, p)
+            p.style = Paint.Style.STROKE; p.strokeJoin = Paint.Join.ROUND; p.strokeWidth = 9f; p.color = 0x99000000.toInt(); c.drawPath(path, p)
+            p.strokeWidth = 5f; p.color = acc; c.drawPath(path, p)
             val q = pts.last(); p.style = Paint.Style.FILL; p.color = Color.WHITE; c.drawCircle(X(q), Y(q), 9f, p)
         }
         p.setShadowLayer(8f, 0f, 2f, 0xCC000000.toInt())
@@ -78,27 +77,24 @@ object Hud {
         p.style = Paint.Style.FILL; p.color = acc; c.drawCircle(1880f - p.measureText(d) - 36f, 66f, 20f, p)
         t(c, "MAX ${(s.max * k).roundToInt()} $u", 1880f, 135f, 36f, Paint.Align.RIGHT)
 
-        // analog speedometer (bottom-left): dark glass panel, grey arc, white ticks, red needle
+        // analog speedometer (bottom-left, half size, no background): grey arc, white ticks, red needle
         val cx = 230f; val cy = 855f; val r = 140f; val mx = if (s.mph) 120f else 200f
-        p.clearShadowLayer()
-        box.set(40f, 700f, 420f, 1040f)
-        p.style = Paint.Style.FILL; p.color = 0x8C0E141E.toInt(); c.drawRoundRect(box, 24f, 24f, p)
-        p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = 0x48FFFFFF; c.drawRoundRect(box, 24f, 24f, p)
-        p.strokeWidth = 6f; p.color = 0x59FFFFFF; p.strokeCap = Paint.Cap.BUTT
+        c.save(); c.translate(5f, 540.5f); c.scale(0.5f, 0.5f)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 6f; p.color = 0xAAFFFFFF.toInt(); p.strokeCap = Paint.Cap.BUTT
         box.set(cx - r, cy - r, cx + r, cy + r); c.drawArc(box, 135f, 270f, false, p)
         for (i in 0..10) {
             val a = Math.toRadians(135.0 + 27.0 * i); val ca = cos(a).toFloat(); val sa = sin(a).toFloat()
-            p.style = Paint.Style.STROKE; p.strokeWidth = 4f; p.color = Color.WHITE
+            p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = Color.WHITE
             c.drawLine(cx + ca * 122f, cy + sa * 122f, cx + ca * 140f, cy + sa * 140f, p)
-            if (i % 2 == 0) t(c, "${(mx * i / 10).toInt()}", cx + ca * 98f, cy + sa * 98f + 8f, 22f, Paint.Align.CENTER, 0xFFCCDDEE.toInt())
+            if (i % 2 == 0) t(c, "${(mx * i / 10).toInt()}", cx + ca * 98f, cy + sa * 98f + 8f, 24f, Paint.Align.CENTER, 0xFFE6EEF7.toInt())
         }
         val na = Math.toRadians(135.0 + 270.0 * min(sp / mx, 1f))
-        p.style = Paint.Style.STROKE; p.strokeWidth = 7f; p.strokeCap = Paint.Cap.ROUND; p.color = 0xFFFF5A4A.toInt()
+        p.style = Paint.Style.STROKE; p.strokeWidth = 9f; p.strokeCap = Paint.Cap.ROUND; p.color = 0xFFFF5A4A.toInt()
         c.drawLine(cx, cy, cx + cos(na).toFloat() * 115f, cy + sin(na).toFloat() * 115f, p)
         p.strokeCap = Paint.Cap.BUTT
-        t(c, "${sp.roundToInt()}", cx, 935f, 60f, Paint.Align.CENTER)
-        t(c, u, cx, 982f, 28f, Paint.Align.CENTER, 0xFF99CCFF.toInt())
-        p.setShadowLayer(8f, 0f, 2f, 0xCC000000.toInt())
+        t(c, "${sp.roundToInt()}", cx, 950f, 84f, Paint.Align.CENTER)
+        t(c, u, cx, 992f, 34f, Paint.Align.CENTER, 0xFF99CCFF.toInt())
+        c.restore()
 
         // location, clock, date, coordinates (bottom-center)
         if (s.place.isNotEmpty()) t(c, s.place, 960f, 900f, 46f, Paint.Align.CENTER)

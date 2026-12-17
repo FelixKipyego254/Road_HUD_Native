@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
     private var csv: OutputStream? = null
     private var lastLoc: Location? = null
     private var lastPath: Location? = null
+    private var lastGps = 0L
     private var chunkMin = 15
     private var autoDim = true
     private var dimmed = false
@@ -255,6 +256,11 @@ class MainActivity : ComponentActivity() {
     // ---------- GPS + place name ----------
     private val loc = object : LocationListener {
         override fun onLocationChanged(l: Location) {
+            if (l.provider == LocationManager.NETWORK_PROVIDER) {   // quick Wi-Fi/mobile position until GPS locks
+                if (System.currentTimeMillis() - lastGps > 15000) { st.lat = l.latitude; st.lon = l.longitude }
+                return
+            }
+            lastGps = System.currentTimeMillis()
             if (l.accuracy > 50f) return
             st.lat = l.latitude; st.lon = l.longitude
             if (l.hasSpeed()) st.speed = l.speed
@@ -282,7 +288,9 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("MissingPermission")
     private fun startLoc() {
         if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) { toast("Location permission is needed for speed and altitude"); return }
-        getSystemService(LocationManager::class.java).requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, loc, Looper.getMainLooper())
+        val lm = getSystemService(LocationManager::class.java)
+        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, loc, Looper.getMainLooper())
+        try { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 0f, loc, Looper.getMainLooper()) } catch (_: Exception) {}
     }
 
     private val placeLoop = object : Runnable {
@@ -299,7 +307,7 @@ class MainActivity : ComponentActivity() {
                     }
                 } catch (_: Exception) {}
             }
-            ui.postDelayed(this, 25000)
+            ui.postDelayed(this, if (st.place.isEmpty()) 5000 else 25000)
         }
     }
 
