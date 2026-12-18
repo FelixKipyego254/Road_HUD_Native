@@ -18,6 +18,9 @@ class HudState {
     @Volatile var grade = 0f
     @Volatile var gx = 0f
     @Volatile var gy = 0f
+    @Volatile var gmax = 0f
+    @Volatile var hyper = 0
+    @Volatile var mapM = 1000
     @Volatile var place = ""
     @Volatile var rec = false
     @Volatile var paused = false
@@ -59,27 +62,46 @@ object Hud {
         val sp = s.speed * k
         val B = 1048f   // shared baseline of the bottom row
 
-        // ---- mini route map (top-left, no box) ----
+        // ---- mini-map card (top-left): arrow at centre, trail behind, scale bar, town + coordinates underneath ----
+        val mx0 = 40f; val my0 = 40f; val ms = 260f; val mcx = mx0 + ms / 2; val mcy = my0 + ms / 2
+        p.clearShadowLayer()
+        box.set(mx0, my0, mx0 + ms, my0 + ms)
+        p.style = Paint.Style.FILL; p.color = 0x66000000; c.drawRoundRect(box, 24f, 24f, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = 0x44FFFFFF; c.drawRoundRect(box, 24f, 24f, p)
+        c.save(); c.clipRect(mx0 + 2f, my0 + 2f, mx0 + ms - 2f, my0 + ms - 2f)
         val pts = s.path.toList()
-        if (pts.isNotEmpty()) {
-            val cs = cos(Math.toRadians(pts[0][0])).toFloat()
-            val a0 = pts.minOf { it[0] }; val a1 = pts.maxOf { it[0] }
-            val o0 = pts.minOf { it[1] }; val o1 = pts.maxOf { it[1] }
-            val sc = min(170f / max(((o1 - o0) * cs).toFloat(), 1e-5f), 170f / max((a1 - a0).toFloat(), 1e-5f))
-            fun X(q: DoubleArray) = 155f + ((q[1] - (o0 + o1) / 2) * cs * sc).toFloat()
-            fun Y(q: DoubleArray) = 155f - ((q[0] - (a0 + a1) / 2) * sc).toFloat()
-            path.reset(); pts.forEachIndexed { i, q -> if (i == 0) path.moveTo(X(q), Y(q)) else path.lineTo(X(q), Y(q)) }
+        if (pts.isNotEmpty() && !s.lat.isNaN()) {
+            val pm = ms / s.mapM
+            val kx = (111320.0 * cos(Math.toRadians(s.lat))).toFloat()
+            path.reset()
+            pts.forEachIndexed { i, q ->
+                val x = mcx + ((q[1] - s.lon) * kx).toFloat() * pm; val y = mcy - ((q[0] - s.lat) * 110540.0).toFloat() * pm
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            path.lineTo(mcx, mcy)
             p.style = Paint.Style.STROKE; p.strokeJoin = Paint.Join.ROUND
             p.strokeWidth = 9f; p.color = 0x99000000.toInt(); c.drawPath(path, p)
             p.strokeWidth = 5f; p.color = acc; c.drawPath(path, p)
-            val q = pts.last(); p.style = Paint.Style.FILL; p.color = Color.WHITE; c.drawCircle(X(q), Y(q), 9f, p)
         }
+        c.save(); c.translate(mcx, mcy); c.rotate(s.hdg)
+        path.reset(); path.moveTo(0f, -20f); path.lineTo(13f, 15f); path.lineTo(0f, 8f); path.lineTo(-13f, 15f); path.close()
+        p.style = Paint.Style.FILL; p.color = acc; c.drawPath(path, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3f; p.color = Color.WHITE; c.drawPath(path, p)
+        c.restore()
+        val by = my0 + ms - 16f
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3f; p.color = Color.WHITE
+        c.drawLine(mx0 + 14f, by, mx0 + ms - 14f, by, p); c.drawLine(mx0 + 14f, by - 7f, mx0 + 14f, by + 7f, p); c.drawLine(mx0 + ms - 14f, by - 7f, mx0 + ms - 14f, by + 7f, p)
+        t(c, if (s.mapM >= 1000) "${s.mapM / 1000} km" else "${s.mapM} m", mcx, by - 10f, 22f, Paint.Align.CENTER)
+        c.restore()
+        p.setShadowLayer(8f, 0f, 2f, 0xCC000000.toInt())
+        if (s.place.isNotEmpty()) fit(c, s.place, mx0, my0 + ms + 38f, 32f, Paint.Align.LEFT, 460f)
+        fit(c, if (s.lat.isNaN()) "Waiting for GPS…" else String.format("%.5f, %.5f", s.lat, s.lon), mx0, my0 + ms + 72f, 24f, Paint.Align.LEFT, 460f)
 
         // ---- heading + REC indicator (top-center) ----
         val card = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")[((s.hdg + 22.5f) / 45f).toInt() % 8]
         t(c, "$card ${s.hdg.roundToInt()}°", 960f, 85f, 56f, Paint.Align.CENTER)
         if (s.rec) {
-            val txt = if (s.paused) "PAUSED" else "REC"
+            val txt = if (s.paused) "PAUSED" else if (s.hyper > 0) "REC ${s.hyper}x" else "REC"
             t(c, txt, 960f, 140f, 40f, Paint.Align.CENTER)
             if (s.paused || System.currentTimeMillis() / 600 % 2 == 0L) {
                 p.style = Paint.Style.FILL; p.color = 0xFFFF2D2D.toInt(); c.drawCircle(960f - p.measureText(txt) / 2 - 22f, 126f, 12f, p)
@@ -115,26 +137,23 @@ object Hud {
         t(c, u, cx, 992f, 34f, Paint.Align.CENTER, 0xFF99CCFF.toInt())
         c.restore()
 
-        // ---- compact G-force dot (beside the speedometer) ----
-        val gcx = 300f; val gcy = 975f; val gr = 42f
+        // ---- compact G-force dot (beside the speedometer), highest g underneath ----
+        val gcx = 300f; val gcy = 950f; val gr = 42f
         p.style = Paint.Style.STROKE; p.strokeWidth = 3f; p.color = 0xCCFFFFFF.toInt(); c.drawCircle(gcx, gcy, gr, p)
         p.strokeWidth = 2f; p.color = 0x88FFFFFF.toInt(); c.drawCircle(gcx, gcy, gr / 2, p)
         c.drawLine(gcx - gr, gcy, gcx + gr, gcy, p); c.drawLine(gcx, gcy - gr, gcx, gcy + gr, p)
         val gm = hypot(s.gx, s.gy); val gk = min(1f, gm / 0.8f); val ga = atan2(s.gy, s.gx)
         p.style = Paint.Style.FILL; p.color = acc
         c.drawCircle(gcx + cos(ga) * gk * (gr - 8f), gcy + sin(ga) * gk * (gr - 8f), 8f, p)
-        t(c, String.format("%.2f g", gm), gcx, B, 24f, Paint.Align.CENTER)
+        t(c, String.format("%.2f g", gm), gcx, 1020f, 24f, Paint.Align.CENTER)
+        t(c, String.format("MAX %.2f g", s.gmax), gcx, B, 22f, Paint.Align.CENTER, dim)
 
         // ---- clock (date optional) ----
         val now = Date()
-        t(c, tf.format(now), 665f, B, 60f, Paint.Align.CENTER)
+        t(c, tf.format(now), 960f, B, 60f, Paint.Align.CENTER)
         p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = acc
-        c.drawCircle(515f, B - 20f, 24f, p); c.drawLine(515f, B - 20f, 515f, B - 35f, p); c.drawLine(515f, B - 20f, 525f, B - 15f, p)
-        if (s.date) t(c, df.format(now), 665f, B - 52f, 26f, Paint.Align.CENTER)
-
-        // ---- town + coordinates underneath, just before the Elevation cluster ----
-        if (s.place.isNotEmpty()) fit(c, s.place, 1360f, B - 38f, 40f, Paint.Align.RIGHT, 440f)
-        fit(c, if (s.lat.isNaN()) "Waiting for GPS…" else String.format("%.5f, %.5f", s.lat, s.lon), 1360f, B, 26f, Paint.Align.RIGHT, 440f)
+        c.drawCircle(810f, B - 20f, 24f, p); c.drawLine(810f, B - 20f, 810f, B - 35f, p); c.drawLine(810f, B - 20f, 820f, B - 15f, p)
+        if (s.date) t(c, df.format(now), 960f, B - 52f, 26f, Paint.Align.CENTER)
 
         // ---- Elevation cluster (bottom-right): profile, altitude, gain, grade ----
         val pr = s.prof.toList()

@@ -20,6 +20,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -27,6 +28,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.util.Rational
+import android.util.Size
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.MotionEvent
@@ -39,11 +41,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.effects.OverlayEffect
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.*
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import kotlin.math.hypot
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -87,6 +94,23 @@ class MainActivity : ComponentActivity() {
     private var swallow = false
     private val ui = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private class CamLife : LifecycleOwner {
+        private val reg = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle get() = reg
+        fun set(s: Lifecycle.State) { reg.currentState = s }
+    }
+    private val camLife = CamLife()
+    private var hyperMode = false
+    private var hypSpeed = 16
+    private var hChunkMin = 120
+    private var micOn = true
+    private var hyp: HyperRecorder? = null
+    private var hypPrev = 0L
+    private var hypLast = 0L
+    private var hypSeg = 0L
+    private var hypReal = 0L
+    private var hypN = 0
+    private val hyperEx = Executors.newSingleThreadExecutor()
     private val colors = listOf("Green" to 0xFF2EE66B.toInt(), "Yellow" to 0xFFFFD60A.toInt(), "Cyan" to 0xFF00E5FF.toInt(),
         "Orange" to 0xFFFF9500.toInt(), "White" to Color.WHITE, "Red" to 0xFFFF3B30.toInt())
 
@@ -113,7 +137,9 @@ class MainActivity : ComponentActivity() {
         }
         window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
         loadCfg(); buildUi()
-        val need = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.ACCESS_FINE_LOCATION).filter { !granted(it) }
+        val want = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 33) want.add(Manifest.permission.POST_NOTIFICATIONS)
+        val need = want.filter { !granted(it) }
         if (need.isEmpty()) init() else permReq.launch(need.toTypedArray())
     }
 
@@ -121,6 +147,8 @@ class MainActivity : ComponentActivity() {
         st.mph = prefs.getBoolean("mph", false); st.date = prefs.getBoolean("date", false)
         st.color = colors[prefs.getInt("color", 0).coerceIn(0, colors.lastIndex)].second
         chunkMin = prefs.getInt("chunk", 15); autoDim = prefs.getBoolean("dim", true)
+        hyperMode = prefs.getBoolean("hyper", false); hypSpeed = prefs.getInt("hspeed", 16); hChunkMin = prefs.getInt("hchunk", 120)
+        micOn = prefs.getBoolean("mic", true); st.mapM = prefs.getInt("mapm", 1000)
         treeUri = prefs.getString("tree", null)?.let { Uri.parse(it) }
     }
 
@@ -169,31 +197,112 @@ class MainActivity : ComponentActivity() {
             val rot = windowManager.defaultDisplay.rotation
             val rs = ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY).build()
             val preview = Preview.Builder().setResolutionSelector(rs).setTargetRotation(rot).build().also { it.setSurfaceProvider(pv.surfaceProvider) }
-            val recorder = Recorder.Builder()
-                .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)))
-                .setTargetVideoEncodingBitRate(16_000_000).build()
-            val v = VideoCapture.Builder(recorder).setTargetRotation(rot).build(); vc = v
-            val ht = HandlerThread("hud").also { it.start() }
-            val fx = OverlayEffect(CameraEffect.VIDEO_CAPTURE, 0, Handler(ht.looper)) { it.printStackTrace() }
-            fx.setOnDrawListener { fr ->
-                val c = fr.overlayCanvas; val w = fr.size.width; val h = fr.size.height
-                c.drawColor(0, PorterDuff.Mode.CLEAR)
-                c.save(); if (rel == 180) c.rotate(180f, w / 2f, h / 2f)
-                Hud.draw(c, w, h, st); c.restore(); true
+            val g = UseCaseGroup.Builder().addUseCase(preview).setViewPort(ViewPort.Builder(Rational(16, 9), rot).build())
+            if (hyperMode) {
+                vc = null
+                val ia = ImageAnalysis.Builder().setResolutionSelector(ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)).build())
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).setTargetRotation(rot).build()
+                ia.setAnalyzer(hyperEx, analyzer)
+                g.addUseCase(ia)
+            } else {
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)))
+                    .setTargetVideoEncodingBitRate(16_000_000).build()
+                val v = VideoCapture.Builder(recorder).setTargetRotation(rot).build(); vc = v
+                val ht = HandlerThread("hud").also { it.start() }
+                val fx = OverlayEffect(CameraEffect.VIDEO_CAPTURE, 0, Handler(ht.looper)) { it.printStackTrace() }
+                fx.setOnDrawListener { fr ->
+                    val c = fr.overlayCanvas; val w = fr.size.width; val h = fr.size.height
+                    c.drawColor(0, PorterDuff.Mode.CLEAR)
+                    c.save(); if (rel == 180) c.rotate(180f, w / 2f, h / 2f)
+                    Hud.draw(c, w, h, st); c.restore(); true
+                }
+                g.addUseCase(v).addEffect(fx)
             }
+            camLife.set(Lifecycle.State.STARTED)
             val prov = f.get(); prov.unbindAll()
-            cam = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA,
-                UseCaseGroup.Builder().addUseCase(preview).addUseCase(v).setViewPort(ViewPort.Builder(Rational(16, 9), rot).build()).addEffect(fx).build())
+            cam = prov.bindToLifecycle(camLife, CameraSelector.DEFAULT_BACK_CAMERA, g.build())
             rel = cam!!.cameraInfo.getSensorRotationDegrees(rot); dispRot = rot
         }, ContextCompat.getMainExecutor(this))
     }
 
     // ---------- recording ----------
     private fun startRec() {
-        if (vc == null) { toast("Camera not ready yet"); return }
+        if (cam == null || (hyperMode && vc != null) || (!hyperMode && vc == null)) { toast("Camera not ready yet"); return }
         wantRec = true; fallback = false; errs = 0; elapsedBase = 0; rotating = false
-        st.dist = 0f; st.max = 0f; st.gain = 0f; st.grade = 0f; altBase = Double.NaN; st.path.clear(); st.prof.clear(); lastLoc = null; lastPath = null
-        st.rec = true; st.paused = false; st.elapsed = 0; updateRecUi(); startSeg(); wake()
+        st.dist = 0f; st.max = 0f; st.gmax = 0f; st.gain = 0f; st.grade = 0f; altBase = Double.NaN; st.path.clear(); st.prof.clear(); lastLoc = null; lastPath = null
+        st.hyper = if (hyperMode) hypSpeed else 0
+        st.rec = true; st.paused = false; st.elapsed = 0; updateRecUi(); wake()
+        try { ContextCompat.startForegroundService(this, Intent(this, RecService::class.java)) } catch (_: Exception) {}
+        if (hyperMode) { hypPrev = 0; hypLast = 0; hypSeg = 0; hypReal = 0; hypN = 0; startHyperSeg() } else startSeg()
+    }
+
+    // ---------- hyperlapse ----------
+    private fun csvHeader() { try { csv?.write("time,lat,lon,alt_m,speed,heading,trip_m\n".toByteArray()) } catch (_: Exception) { csv = null } }
+
+    private fun openDest(name: String): ParcelFileDescriptor? {
+        val t = treeUri
+        if (t != null && !fallback) try {
+            val dir = DocumentsContract.buildDocumentUriUsingTree(t, DocumentsContract.getTreeDocumentId(t))
+            val pfd = contentResolver.openFileDescriptor(DocumentsContract.createDocument(contentResolver, dir, "video/mp4", "$name.mp4")!!, "rw")!!
+            csv = contentResolver.openOutputStream(DocumentsContract.createDocument(contentResolver, dir, "text/csv", "$name.csv")!!)
+            csvHeader(); return pfd
+        } catch (e: Exception) { fallback = true; toast("SD card unavailable, saving to phone") }
+        val cv = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.mp4"); put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/MileMemories")
+        }
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
+        val pfd = contentResolver.openFileDescriptor(uri, "rw")
+        try {
+            val cc = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.csv"); put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/MileMemories")
+            }
+            contentResolver.insert(MediaStore.Files.getContentUri("external"), cc)?.let { csv = contentResolver.openOutputStream(it) }
+        } catch (_: Exception) { csv = null }
+        csvHeader(); return pfd
+    }
+
+    private fun startHyperSeg() {
+        try {
+            val name = "MH_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + "_" + (++hypN)
+            val pfd = openDest(name) ?: throw Exception("could not create file")
+            hyp = HyperRecorder(pfd, st, 8_000_000); hypSeg = 0; hypLast = 0
+        } catch (e: Exception) {
+            if (++errs > 3) { stopRec(); toast("Hyperlapse stopped: $e") } else { fallback = true; startHyperSeg() }
+        }
+    }
+
+    private val analyzer = ImageAnalysis.Analyzer { img ->
+        try {
+            val ts = img.imageInfo.timestamp
+            val dt = ts - hypPrev; hypPrev = ts
+            val on = wantRec && !st.paused
+            if (on) { if (dt in 1..500_000_000L) { hypReal += dt; hypSeg += dt }; st.elapsed = hypReal / 1_000_000_000L }
+            val h = hyp
+            val iv = hypSpeed * 33_333_333L
+            if (on && h != null && ts - hypLast >= iv) {
+                hypLast = if (ts - hypLast > 2 * iv) ts else hypLast + iv
+                val bmp = img.toBitmap()
+                try { h.add(bmp, img.imageInfo.rotationDegrees) } finally { bmp.recycle() }
+                if (hypSeg >= hChunkMin * 60_000_000_000L) {
+                    hyp = null; h.finish()
+                    ui.post { try { csv?.close() } catch (_: Exception) {}; csv = null; if (wantRec) startHyperSeg() }
+                }
+            }
+        } catch (e: Exception) {
+            val h = hyp; hyp = null
+            try { h?.finish() } catch (_: Exception) {}
+            ui.post {
+                if (wantRec) {
+                    fallback = true; try { csv?.close() } catch (_: Exception) {}; csv = null
+                    if (++errs > 3) { stopRec(); toast("Hyperlapse stopped: $e") } else startHyperSeg()
+                }
+            }
+        } finally { img.close() }
     }
 
     @SuppressLint("MissingPermission")
@@ -225,7 +334,7 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) { csv = null }
         }
         try { csv?.write("time,lat,lon,alt_m,speed,heading,trip_m\n".toByteArray()) } catch (e: Exception) { csv = null }
-        if (granted(Manifest.permission.RECORD_AUDIO)) pr = pr.withAudioEnabled()
+        if (micOn && granted(Manifest.permission.RECORD_AUDIO)) pr = pr.withAudioEnabled()
         recording = pr.start(ContextCompat.getMainExecutor(this)) { e -> onEvent(e) }
     }
 
@@ -249,17 +358,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun togglePause() {
-        val r = recording ?: return
-        if (st.paused) r.resume() else r.pause()
+        val r = recording
+        if (r != null) { if (st.paused) r.resume() else r.pause() } else if (!hyperMode) return
         st.paused = !st.paused; updateRecUi()
     }
 
     private fun stopRec() {
-        wantRec = false; st.rec = false; st.paused = false; updateRecUi()
+        wantRec = false; st.rec = false; st.paused = false; st.hyper = 0; updateRecUi()
         recording?.stop(); recording = null; ui.removeCallbacks(dimR); setBright(-1f)
+        val h = hyp; hyp = null
+        if (h != null) { hyperEx.execute { try { h.finish() } catch (_: Exception) {} }; try { csv?.close() } catch (_: Exception) {}; csv = null }
+        stopService(Intent(this, RecService::class.java))
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) camLife.set(Lifecycle.State.CREATED)
     }
 
-    override fun onStop() { if (wantRec) { stopRec(); toast("Recording stopped because the app left the screen") }; super.onStop() }
+    override fun onStart() { super.onStart(); if (inited) camLife.set(Lifecycle.State.STARTED) }
+    override fun onStop() { if (!wantRec && inited) camLife.set(Lifecycle.State.CREATED); super.onStop() }
 
     // ---------- G-force (phone mounted in landscape, camera facing forward) ----------
     private val gl = object : SensorEventListener {
@@ -267,6 +381,7 @@ class MainActivity : ComponentActivity() {
             val gx = (if (dispRot == Surface.ROTATION_270) e.values[1] else -e.values[1]) / 9.81f
             val gy = e.values[2] / 9.81f
             st.gx += (gx - st.gx) * 0.2f; st.gy += (gy - st.gy) * 0.2f
+            if (wantRec && !st.paused) { val gm = hypot(st.gx, st.gy); if (gm > st.gmax) st.gmax = gm }
         }
         override fun onAccuracyChanged(s: Sensor?, a: Int) {}
     }
@@ -298,7 +413,7 @@ class MainActivity : ComponentActivity() {
             if (last == null || d >= 3f) { odo += d; if (wantRec && !st.paused) st.dist += d; lastLoc = l }
             val lp = lastPath
             if (lp == null || lp.distanceTo(l) >= 10f) {
-                lastPath = l; st.path.add(doubleArrayOf(l.latitude, l.longitude)); if (st.path.size > 300) st.path.removeAt(0)
+                lastPath = l; st.path.add(doubleArrayOf(l.latitude, l.longitude)); if (st.path.size > 800) st.path.removeAt(0)
                 if (!st.alt.isNaN() && (st.prof.isEmpty() || odo - st.prof.last()[0] >= 20f)) {
                     st.prof.add(floatArrayOf(odo, st.alt.toFloat())); if (st.prof.size > 120) st.prof.removeAt(0)
                     val ref = st.prof.lastOrNull { odo - it[0] >= 60f }
@@ -334,7 +449,7 @@ class MainActivity : ComponentActivity() {
                         val town = listOf("town", "city", "village", "suburb", "county").map { a.optString(it) }.firstOrNull { it.isNotEmpty() } ?: ""
                         st.place = listOf(a.optString("road"), town).filter { it.isNotEmpty() }.joinToString(", ")
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) { st.place = Towns.nearest(la, lo) }
             }
             ui.postDelayed(this, if (st.place.isEmpty()) 5000 else 25000)
         }
@@ -370,6 +485,17 @@ class MainActivity : ComponentActivity() {
             chunkMin = listOf(3, 5, 10, 15)[it]; prefs.edit().putInt("chunk", chunkMin).apply() })
         row("Show date", CheckBox(this).apply { isChecked = st.date; setOnCheckedChangeListener { _, c -> st.date = c; prefs.edit().putBoolean("date", c).apply() } })
         row("Dim screen while recording", CheckBox(this).apply { isChecked = autoDim; setOnCheckedChangeListener { _, c -> autoDim = c; prefs.edit().putBoolean("dim", c).apply() } })
+        row("Mode", spin(listOf("Normal video", "Hyperlapse"), if (hyperMode) 1 else 0) { v ->
+            val hm = v == 1
+            if (hm != hyperMode) { hyperMode = hm; prefs.edit().putBoolean("hyper", hm).apply(); if (!wantRec && inited) bindCamera() }
+        }.apply { isEnabled = !wantRec })
+        row("Hyperlapse speed", spin(listOf("4x", "8x", "16x", "32x", "64x"), listOf(4, 8, 16, 32, 64).indexOf(hypSpeed).coerceAtLeast(2)) {
+            hypSpeed = listOf(4, 8, 16, 32, 64)[it]; prefs.edit().putInt("hspeed", hypSpeed).apply() })
+        row("Hyperlapse file every", spin(listOf("1 hour", "2 hours", "4 hours", "8 hours"), listOf(60, 120, 240, 480).indexOf(hChunkMin).coerceAtLeast(1)) {
+            hChunkMin = listOf(60, 120, 240, 480)[it]; prefs.edit().putInt("hchunk", hChunkMin).apply() })
+        row("Record sound", CheckBox(this).apply { isChecked = micOn; setOnCheckedChangeListener { _, c -> micOn = c; prefs.edit().putBoolean("mic", c).apply() } })
+        row("Map width", spin(listOf("500 m", "1 km", "2 km", "5 km"), listOf(500, 1000, 2000, 5000).indexOf(st.mapM).coerceAtLeast(1)) {
+            st.mapM = listOf(500, 1000, 2000, 5000)[it]; prefs.edit().putInt("mapm", st.mapM).apply() })
         val where = TextView(this).apply { textSize = 14f; text = if (treeUri != null) "Saving to: chosen folder (SD card)" else "Saving to: phone (Movies/MileMemories)" }
         col.addView(where)
         col.addView(Button(this).apply { text = "Choose SD card folder"; setOnClickListener {
